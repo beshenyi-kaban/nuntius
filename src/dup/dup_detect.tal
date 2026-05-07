@@ -1,0 +1,143 @@
+?SECTION ^nunt^dup
+?SOURCE  ../common/types.tal
+?SOURCE  ../common/errors.tal
+?SOURCE  ../common/util.tal
+
+! ---------------------------------------------------------------------------
+! Duplicate detection.
+!
+! SWIFT requires the receiver to detect duplicate messages over a
+! 5-day sliding window using the sender BIC and the MIR (Message Input
+! Reference).  A repeat is signalled to operations as PDM (Possible
+! Duplicate Message) when the same {sender, MIR} pair is seen twice.
+!
+! The window is held in memory as an open-addressed hash table.  Once a
+! day the supervisor checkpoints the window to $DATA01.NUNTDAT.DUPIDX so
+! that a process restart does not re-let-through duplicates.
+! ---------------------------------------------------------------------------
+
+LITERAL ^dup^window^slots = 65536;
+LITERAL ^dup^window^days  = 5;
+
+STRUCT ^dup^entry^t (*);
+  BEGIN
+    STRING sender [0:^bic^len-1];
+    STRING mir    [0:^mir^len-1];
+    INT(32) seen^date;          ! YYYYMMDD
+    INT     hits;
+    INT     in^use;
+  END;
+
+STRUCT .EXT ^dup^tbl (*);
+  BEGIN
+    STRUCT slot [0:^dup^window^slots-1] (^dup^entry^t);
+    INT    n^used;
+  END;
+
+PROC ^dup^init;
+BEGIN
+  INT i;
+  FOR i := 0 TO ^dup^window^slots - 1 DO ^dup^tbl.slot[i].in^use := 0;
+  ^dup^tbl.n^used := 0;
+END;
+
+INT PROC ^dup^hash (sender, mir);
+  STRING .sender, .mir;
+BEGIN
+  INT(32) h;
+  INT     i;
+  h := 14695981039346656D;          ! FNV-1a 64-bit basis (truncated)
+  FOR i := 0 TO ^bic^len - 1 DO h := (h LXOR $DBL(sender[i])) * 1099511628211D;
+  FOR i := 0 TO ^mir^len - 1 DO h := (h LXOR $DBL(mir[i]))    * 1099511628211D;
+  RETURN $INT(h MOD $DBL(^dup^window^slots));
+END;
+
+! Today as YYYYMMDD (GMT).  The supervisor caches this and refreshes
+! once per minute; we just read the cached value here.
+INT(32) ^dup^today^cache := 0D;
+
+! Compute the difference in days between two YYYYMMDD-encoded dates.
+! Approximate -- correct enough for "within 5 days" decisions.
+INT PROC ^dup^days^between (later, earlier);
+  INT(32) later, earlier;
+BEGIN
+  INT(32) ly, lm, ld, ey, em, ed;
+  INT(32) lj, ej;
+  ly := later  / 10000D;
+  lm := (later  / 100D) MOD 100D;
+  ld := later  MOD 100D;
+  ey := earlier / 10000D;
+  em := (earlier / 100D) MOD 100D;
+  ed := earlier MOD 100D;
+  ! Years * 365 + months * 30 + days -- close enough for the 5-day
+  ! window check.  Off-by-one at month boundaries is acceptable.
+  lj := ly * 365D + lm * 30D + ld;
+  ej := ey * 365D + em * 30D + ed;
+  RETURN $INT(lj - ej);
+END;
+
+! ---------------------------------------------------------------------------
+! Check-and-record.  Returns:
+!   ^err^ok            first time this {sender, MIR} has been seen
+!   ^err^dup^pdm       already seen within the window
+!   ^err^internal      cache full (operator notified)
+!
+! NOTE: callers must serialise; the dup table is not thread-safe.  The
+! router invokes this from its single request loop, so no locking is
+! needed in practice.
+! ---------------------------------------------------------------------------
+INT PROC ^dup^check^and^record (sender, mir, today);
+  STRING .sender, .mir;
+  INT(32) today;
+BEGIN
+  INT idx, i, probes;
+  INT(32) age;
+  idx := ^dup^hash (sender, mir);
+  probes := 0;
+  WHILE probes < 32 DO
+    BEGIN
+      i := (idx + probes) MOD ^dup^window^slots;
+      IF ^dup^tbl.slot[i].in^use = 0 THEN
+        BEGIN
+          ^dup^tbl.slot[i].sender ':=' sender FOR ^bic^len;
+          ^dup^tbl.slot[i].mir    ':=' mir    FOR ^mir^len;
+          ^dup^tbl.slot[i].seen^date := today;
+          ^dup^tbl.slot[i].hits      := 1;
+          ^dup^tbl.slot[i].in^use    := 1;
+          ^dup^tbl.n^used := ^dup^tbl.n^used + 1;
+          RETURN ^err^ok;
+        END;
+      IF ^cmp^bytes (^dup^tbl.slot[i].sender, sender, ^bic^len) = 0 AND
+         ^cmp^bytes (^dup^tbl.slot[i].mir,    mir,    ^mir^len) = 0 THEN
+        BEGIN
+          age := $DBL (^dup^days^between (today, ^dup^tbl.slot[i].seen^date));
+          IF age <= $DBL(^dup^window^days) THEN
+            BEGIN
+              ^dup^tbl.slot[i].hits := ^dup^tbl.slot[i].hits + 1;
+              RETURN ^err^dup^pdm;
+            END;
+          ! Outside window -- treat as a new message; reuse the slot.
+          ^dup^tbl.slot[i].seen^date := today;
+          ^dup^tbl.slot[i].hits      := 1;
+          RETURN ^err^ok;
+        END;
+      probes := probes + 1;
+    END;
+  RETURN ^err^internal;
+END;
+
+! Sweep entries older than the window out of the table.  Called once per
+! minute by the supervisor.
+PROC ^dup^sweep (today);
+  INT(32) today;
+BEGIN
+  INT i;
+  FOR i := 0 TO ^dup^window^slots - 1 DO
+    IF ^dup^tbl.slot[i].in^use <> 0 THEN
+      IF ^dup^days^between (today, ^dup^tbl.slot[i].seen^date) > ^dup^window^days
+        THEN
+          BEGIN
+            ^dup^tbl.slot[i].in^use := 0;
+            ^dup^tbl.n^used := ^dup^tbl.n^used - 1;
+          END;
+END;

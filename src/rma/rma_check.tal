@@ -1,0 +1,182 @@
+?SECTION ^nunt^rma
+?SOURCE  ../common/types.tal
+?SOURCE  ../common/errors.tal
+?SOURCE  ../common/util.tal
+
+! ---------------------------------------------------------------------------
+! Relationship Management Application -- authorisation cache.
+!
+! For every (sender BIC, receiver BIC, MT) triple SWIFT requires a
+! standing RMA permission.  The master copy lives in NonStop SQL
+! ($DATA01.NUNTREF.RMA).  The router maintains an in-memory LRU of
+! recently consulted permissions; entries expire after ^rma^ttl^secs
+! seconds.
+! ---------------------------------------------------------------------------
+
+LITERAL ^rma^cache^size = 1024;
+LITERAL ^rma^ttl^secs   = 1800;       ! 30 minutes
+
+STRUCT ^rma^entry^t (*);
+  BEGIN
+    STRING sender   [0:^bic^len-1];
+    STRING receiver [0:^bic^len-1];
+    STRING mt       [0:^mt^code^len-1];
+    INT    permitted;                 ! 1 = allowed, 0 = denied
+    INT(32) loaded^secs;              ! seconds since gateway start
+    INT    lru^next;                  ! intrusive LRU links
+    INT    lru^prev;
+    INT    in^use;                    ! 0 = empty slot
+  END;
+
+INT(32) ^rma^now^secs := 0D;          ! ticked by the supervisor every second
+
+STRUCT ^rma^cache (*);
+  BEGIN
+    STRUCT slot [0:^rma^cache^size-1] (^rma^entry^t);
+    INT    lru^head;                  ! most-recently used
+    INT    lru^tail;                  ! least-recently used
+    INT    n^used;
+  END;
+
+STRUCT .EXT ^rma^c (^rma^cache);
+
+PROC ^rma^init;
+BEGIN
+  INT i;
+  FOR i := 0 TO ^rma^cache^size - 1 DO
+    BEGIN
+      ^rma^c.slot[i].in^use   := 0;
+      ^rma^c.slot[i].lru^next := -1;
+      ^rma^c.slot[i].lru^prev := -1;
+    END;
+  ^rma^c.lru^head := -1;
+  ^rma^c.lru^tail := -1;
+  ^rma^c.n^used   := 0;
+END;
+
+! Hash three keys into a slot index using a simple FNV-1a fold.  The
+! slot index is then used as the *starting point* for open addressing.
+INT PROC ^rma^hash (sender, receiver, mt);
+  STRING .sender, .receiver, .mt;
+BEGIN
+  INT(32) h;
+  INT     i;
+  h := 2166136261D;
+  FOR i := 0 TO ^bic^len - 1 DO h := (h LXOR $DBL(sender[i]))   * 16777619D;
+  FOR i := 0 TO ^bic^len - 1 DO h := (h LXOR $DBL(receiver[i])) * 16777619D;
+  FOR i := 0 TO ^mt^code^len - 1 DO h := (h LXOR $DBL(mt[i]))   * 16777619D;
+  RETURN $INT(h MOD $DBL(^rma^cache^size));
+END;
+
+! Promote a slot to LRU head.
+PROC ^rma^touch (slot^idx);
+  INT slot^idx;
+BEGIN
+  INT prev, next;
+  IF slot^idx = ^rma^c.lru^head THEN RETURN;
+  prev := ^rma^c.slot[slot^idx].lru^prev;
+  next := ^rma^c.slot[slot^idx].lru^next;
+  IF prev <> -1 THEN ^rma^c.slot[prev].lru^next := next;
+  IF next <> -1 THEN ^rma^c.slot[next].lru^prev := prev;
+  IF slot^idx = ^rma^c.lru^tail THEN ^rma^c.lru^tail := prev;
+  ^rma^c.slot[slot^idx].lru^prev := -1;
+  ^rma^c.slot[slot^idx].lru^next := ^rma^c.lru^head;
+  IF ^rma^c.lru^head <> -1 THEN
+    ^rma^c.slot[^rma^c.lru^head].lru^prev := slot^idx;
+  ^rma^c.lru^head := slot^idx;
+  IF ^rma^c.lru^tail = -1 THEN ^rma^c.lru^tail := slot^idx;
+END;
+
+! Look up a permission in the cache.  Returns 1 if the cached entry says
+! the relationship is permitted, 0 if denied, ^err^rma^not^found if the
+! cache has no entry (caller falls back to SQL).
+INT PROC ^rma^cache^lookup (sender, receiver, mt);
+  STRING .sender, .receiver, .mt;
+BEGIN
+  INT i, idx, probes;
+  STRING .e;
+  idx := ^rma^hash (sender, receiver, mt);
+  probes := 0;
+  WHILE probes < 16 DO
+    BEGIN
+      i := (idx + probes) MOD ^rma^cache^size;
+      IF ^rma^c.slot[i].in^use = 0 THEN
+        RETURN ^err^rma^not^found;
+      IF ^cmp^bytes (^rma^c.slot[i].sender,   sender,   ^bic^len) = 0 AND
+         ^cmp^bytes (^rma^c.slot[i].receiver, receiver, ^bic^len) = 0 AND
+         ^cmp^bytes (^rma^c.slot[i].mt,       mt,       ^mt^code^len) = 0 THEN
+        BEGIN
+          ! Honour the TTL.  If the entry is too old we report "not
+          ! found" so the caller can refresh from the master file.
+          IF ^rma^now^secs - ^rma^c.slot[i].loaded^secs > $DBL(^rma^ttl^secs)
+            THEN
+              BEGIN
+                ^rma^c.slot[i].in^use := 0;
+                RETURN ^err^rma^not^found;
+              END;
+          CALL ^rma^touch (i);
+          RETURN ^rma^c.slot[i].permitted;
+        END;
+      probes := probes + 1;
+    END;
+  RETURN ^err^rma^not^found;
+END;
+
+! Insert (or update) an entry.  Evicts the LRU tail if the cache is
+! full.  This is the only writer; callers must serialise access to the
+! cache through the router's request loop.
+PROC ^rma^cache^insert (sender, receiver, mt, permitted);
+  STRING .sender, .receiver, .mt;
+  INT    permitted;
+BEGIN
+  INT idx, i, probes, victim;
+  idx := ^rma^hash (sender, receiver, mt);
+  probes := 0;
+  WHILE probes < 16 DO
+    BEGIN
+      i := (idx + probes) MOD ^rma^cache^size;
+      IF ^rma^c.slot[i].in^use = 0 THEN
+        BEGIN
+          ^rma^c.slot[i].sender   ':=' sender   FOR ^bic^len;
+          ^rma^c.slot[i].receiver ':=' receiver FOR ^bic^len;
+          ^rma^c.slot[i].mt       ':=' mt       FOR ^mt^code^len;
+          ^rma^c.slot[i].permitted   := permitted;
+          ^rma^c.slot[i].loaded^secs := ^rma^now^secs;
+          ^rma^c.slot[i].in^use      := 1;
+          CALL ^rma^touch (i);
+          ^rma^c.n^used := ^rma^c.n^used + 1;
+          RETURN;
+        END;
+      probes := probes + 1;
+    END;
+  ! No empty slot in the probe window.  Evict the LRU head and insert
+  ! at the natural slot index.
+  victim := ^rma^c.lru^head;
+  IF victim = -1 THEN RETURN;
+  ^rma^c.slot[victim].in^use := 0;
+  CALL ^rma^cache^insert (sender, receiver, mt, permitted);
+END;
+
+! ---------------------------------------------------------------------------
+! Reload the entire cache from the SQL master.  Called at startup and
+! every ^rma^ttl^secs seconds by the supervisor.  The actual SQL fetch
+! is delegated to the C wrapper in cextdecs (see doc/architecture.md).
+! ---------------------------------------------------------------------------
+EXTERNAL INT PROC ^rma^sql^fetch^all (callback);
+
+! Public entry point used by the router.
+INT PROC ^rma^check (sender, receiver, mt);
+  STRING .sender, .receiver, .mt;
+BEGIN
+  STRING ks [0:^bic^len-1];
+  STRING kr [0:^bic^len-1];
+  INT result;
+  ks ':=' sender   FOR ^bic^len;
+  kr ':=' receiver FOR ^bic^len;
+  CALL ^upper^string (ks, ^bic^len);
+  CALL ^upper^string (kr, ^bic^len);
+  result := ^rma^cache^lookup (ks, kr, mt);
+  IF result = 1 THEN RETURN ^err^ok;
+  IF result = 0 THEN RETURN ^err^rma^denied;
+  RETURN ^err^rma^not^found;
+END;

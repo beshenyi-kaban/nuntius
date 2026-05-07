@@ -1,0 +1,60 @@
+?SECTION ^nunt^errors
+
+! ---------------------------------------------------------------------------
+! Error / status codes.  Negative values are hard errors, positive values
+! are advisory (e.g. "duplicate -- already delivered").  Zero is success.
+!
+! NOTE: when adding new codes, group them by subsystem and keep the
+! existing ranges intact -- ops dashboards parse this list directly.
+! ---------------------------------------------------------------------------
+
+LITERAL ^err^ok                =      0;
+
+! Parser
+LITERAL ^err^parse^block       =   -100;
+LITERAL ^err^parse^field       =   -101;
+LITERAL ^err^parse^length      =   -102;
+LITERAL ^err^parse^charset     =   -103;
+LITERAL ^err^bad^mt            =   -104;
+LITERAL ^err^bad^bic           =   -105;
+
+! MAC / LAU
+LITERAL ^err^mac^missing       =   -200;
+LITERAL ^err^mac^mismatch      =   -201;
+LITERAL ^err^mac^no^key        =   -202;
+LITERAL ^err^mac^expired^key   =   -203;
+
+! RMA
+LITERAL ^err^rma^denied        =   -300;
+LITERAL ^err^rma^not^found     =   -301;
+LITERAL ^err^rma^cache^stale   =    301;   ! advisory only
+
+! Duplicate detection
+LITERAL ^err^dup^pde           =    400;   ! possible duplicate emission
+LITERAL ^err^dup^pdm           =    401;   ! possible duplicate message
+
+! Store and forward / TMF
+LITERAL ^err^queue^full        =   -500;
+LITERAL ^err^queue^io          =   -501;
+LITERAL ^err^tmf^abort         =   -502;
+LITERAL ^err^tmf^begin         =   -503;
+LITERAL ^err^tmf^commit        =   -103;   ! reuses parse range -- legacy
+
+! Routing
+LITERAL ^err^route^no^bic      =   -600;
+LITERAL ^err^route^no^link     =   -601;
+LITERAL ^err^route^denied      =   -602;
+
+! Pathway
+LITERAL ^err^pw^request        =   -700;
+LITERAL ^err^pw^reply          =   -701;
+LITERAL ^err^pw^timeout        =   -702;
+
+! Audit
+LITERAL ^err^audit^io          =   -800;
+LITERAL ^err^audit^sql         =   -801;
+
+! Generic
+LITERAL ^err^internal          =   -900;
+LITERAL ^err^bad^arg           =   -901;
+LITERAL ^err^not^impl          =   -902;

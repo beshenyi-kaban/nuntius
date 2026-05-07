@@ -1,0 +1,122 @@
+?SECTION ^nunt^types
+?SOURCE  $SYSTEM.SYSTEM.EXTDECS0(JULIANTIMESTAMP)
+
+! ---------------------------------------------------------------------------
+! nunt^types -- shared type, structure and literal declarations.
+!
+! All structures in this module are declared with explicit field offsets so
+! that the wire layout matches the on-disk Enscribe layout byte for byte.
+! ---------------------------------------------------------------------------
+
+LITERAL ^max^msg^bytes        = 10000;   ! SWIFT FIN message hard ceiling
+LITERAL ^max^block4^bytes     =  9800;
+LITERAL ^bic^len              =    11;   ! BIC11 (the SWIFT standard)
+LITERAL ^bic8^len             =     8;
+LITERAL ^mir^len              =    16;   ! input reference, sender + seq
+LITERAL ^mor^len              =    16;
+LITERAL ^mt^code^len          =     3;
+LITERAL ^lt^code^len          =     1;   ! logical terminal qualifier
+LITERAL ^max^field^bytes      =   500;
+LITERAL ^max^lines^per^field  =    35;
+LITERAL ^mac^bytes            =     8;   ! ISO 9797-1 alg 3 result, 64-bit
+LITERAL ^lau^hex^len          =    32;
+LITERAL ^session^seq^len      =     4;
+
+! ---------------------------------------------------------------------------
+! Message identifier -- used everywhere as the handle to a message.
+! 64 bytes total.  Padded so the structure aligns on a 4-byte boundary.
+! ---------------------------------------------------------------------------
+STRUCT ^msg^id^t (*);
+  BEGIN
+    STRING sender^bic [0:^bic^len-1];      !  0..10
+    STRING receiver^bic [0:^bic^len-1];    ! 11..21
+    STRING mt           [0:^mt^code^len-1];! 22..24
+    STRING mir          [0:^mir^len-1];    ! 25..40
+    STRING input^date   [0:5];             ! 41..46  YYMMDD
+    STRING priority;                       ! 47      'N' / 'U' / 'S'
+    STRING delivery^mon;                   ! 48      Y/N
+    STRING obs;                            ! 49      Y/N obsolescence
+    INT    flags;                          ! 50..51  bit map
+    INT(32) inserted^jts;                  ! 52..55  julian timestamp
+    STRING reserved [0:7];                 ! 56..63  pad to 64
+  END;
+
+! ---------------------------------------------------------------------------
+! Block 1 (basic header) -- 25 chars on the wire, 1: ... }
+! Layout:  {1:F01BANKBEBBAXXX0123456789}
+!              |  |   |          |   |
+!              app|   LT addr    sess|seq
+!              service id (01)
+! ---------------------------------------------------------------------------
+STRUCT ^blk1^t (*);
+  BEGIN
+    STRING app^id;                         ! 'F' / 'A' / 'L'
+    STRING svc^id [0:1];                   ! '01' / '21' etc
+    STRING lt^addr [0:11];                 ! BIC11 + LT
+    STRING session [0:3];
+    STRING seq     [0:5];
+  END;
+
+STRUCT ^blk2^input^t (*);
+  BEGIN
+    STRING io^ind;                         ! 'I'
+    STRING mt        [0:^mt^code^len-1];
+    STRING dest^addr [0:11];
+    STRING priority;
+    STRING dlv^mon;
+    STRING obs    [0:2];
+  END;
+
+STRUCT ^blk2^output^t (*);
+  BEGIN
+    STRING io^ind;                         ! 'O'
+    STRING mt        [0:^mt^code^len-1];
+    STRING input^time [0:3];               ! HHMM
+    STRING mir       [0:27];               ! sender date+addr+session+seq
+    STRING output^date[0:5];               ! YYMMDD
+    STRING output^time[0:3];               ! HHMM
+    STRING priority;
+  END;
+
+! ---------------------------------------------------------------------------
+! Decoded field -- one tag (e.g. ":20:") plus its multi-line value.
+! 'lines' is a packed array; line boundaries are kept in 'line^off'.
+! ---------------------------------------------------------------------------
+STRUCT ^field^t (*);
+  BEGIN
+    STRING tag    [0:2];                   ! e.g. "20", "32A"
+    INT    n^lines;
+    INT    line^off [0:^max^lines^per^field-1];
+    INT    total^len;
+    STRING data   [0:^max^field^bytes-1];
+  END;
+
+! ---------------------------------------------------------------------------
+! Parsed message in flight.  The parser populates this once.  Downstream
+! components (router, MAC, RMA) read only.
+! ---------------------------------------------------------------------------
+STRUCT ^parsed^msg^t (*);
+  BEGIN
+    STRUCT blk1   (^blk1^t);
+    STRUCT blk2i  (^blk2^input^t);
+    STRUCT blk2o  (^blk2^output^t);
+    STRUCT id     (^msg^id^t);
+    INT    n^fields;
+    STRUCT fld [0:63] (^field^t);
+    INT    blk3^present;
+    INT    blk5^present;
+    STRING lau^hex [0:^lau^hex^len-1];
+    STRING mac^hex [0:15];                 ! 16 hex chars = 64 bit MAC
+    INT    direction;                      ! 0 = inbound, 1 = outbound
+    INT    raw^len;
+    STRING raw [0:^max^msg^bytes-1];
+  END;
+
+! Direction constants
+LITERAL ^dir^inbound  = 0;
+LITERAL ^dir^outbound = 1;
+
+! Priority codes
+LITERAL ^prio^normal  = "N";
+LITERAL ^prio^urgent  = "U";
+LITERAL ^prio^system  = "S";

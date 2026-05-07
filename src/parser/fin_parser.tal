@@ -1,0 +1,254 @@
+?SECTION ^nunt^fin^parser
+?SOURCE  ../common/types.tal
+?SOURCE  ../common/errors.tal
+?SOURCE  ../common/util.tal
+
+! ---------------------------------------------------------------------------
+! SWIFT FIN block parser.
+!
+! A FIN message is an ASCII envelope:
+!
+!   {1:F01BANKBEBBAXXX0123456789}{2:I103DEUTDEFFXXXXN}{3:{108:MT103REF}}
+!   {4:
+!   :20:REFERENCE
+!   :32A:240115USD123,45
+!   ...
+!   -}{5:{MAC:XXXXXXXX}{CHK:YYYYYYYYYYYY}}
+!
+! The parser walks the buffer once and fills a ^parsed^msg^t.  No copies
+! are made of the field text -- ^field^t.data points back into the
+! original buffer through 'line^off'.
+! ---------------------------------------------------------------------------
+
+INT PROC ^fp^scan^block^header (raw, raw^len, off, blk^id, body^off);
+  STRING .raw;
+  INT    raw^len, off;
+  INT    .blk^id, .body^off;
+BEGIN
+  INT i;
+  i := off;
+  IF raw[i] <> "{" THEN RETURN ^err^parse^block;
+  i := i + 1;
+  IF i >= raw^len THEN RETURN ^err^parse^block;
+  IF raw[i] < "0" OR raw[i] > "9" THEN RETURN ^err^parse^block;
+  blk^id := raw[i] - "0";
+  i := i + 1;
+  IF raw[i] <> ":" THEN RETURN ^err^parse^block;
+  body^off := i + 1;
+  RETURN ^err^ok;
+END;
+
+! Find the matching '}' of an opening '{' at 'open^off'.  Honours nested
+! braces (block 3 and 5 contain nested {tag:value} subfields).
+INT PROC ^fp^find^close (raw, raw^len, open^off, close^off);
+  STRING .raw;
+  INT    raw^len, open^off;
+  INT    .close^off;
+BEGIN
+  INT i, depth;
+  depth := 0;
+  i := open^off;
+  WHILE i < raw^len DO
+    BEGIN
+      IF raw[i] = "{" THEN depth := depth + 1;
+      IF raw[i] = "}" THEN
+        BEGIN
+          depth := depth - 1;
+          IF depth = 0 THEN
+            BEGIN
+              close^off := i;
+              RETURN ^err^ok;
+            END;
+        END;
+      i := i + 1;
+    END;
+  RETURN ^err^parse^block;
+END;
+
+! ---------------------------------------------------------------------------
+! Parse block 1 body: F01BANKBEBBAXXX0123456789  (25 chars)
+! ---------------------------------------------------------------------------
+INT PROC ^fp^parse^blk1 (raw, body^off, body^len, blk1);
+  STRING .raw;
+  INT    body^off, body^len;
+  STRUCT .blk1 (^blk1^t);
+BEGIN
+  IF body^len < 25 THEN RETURN ^err^parse^block;
+  blk1.app^id := raw[body^off];
+  blk1.svc^id ':=' raw[body^off + 1] FOR 2;
+  blk1.lt^addr ':=' raw[body^off + 3] FOR 12;
+  blk1.session ':=' raw[body^off + 15] FOR 4;
+  blk1.seq     ':=' raw[body^off + 19] FOR 6;
+  RETURN ^err^ok;
+END;
+
+! Parse block 2 input  (I-form)  : I103DEUTDEFFXXXXN[3][NNN]
+INT PROC ^fp^parse^blk2i (raw, body^off, body^len, blk2);
+  STRING .raw;
+  INT    body^off, body^len;
+  STRUCT .blk2 (^blk2^input^t);
+BEGIN
+  IF body^len < 17 THEN RETURN ^err^parse^block;
+  blk2.io^ind  := raw[body^off];
+  blk2.mt        ':=' raw[body^off + 1] FOR 3;
+  blk2.dest^addr ':=' raw[body^off + 4] FOR 12;
+  blk2.priority  := raw[body^off + 16];
+  IF body^len > 17 THEN blk2.dlv^mon := raw[body^off + 17]
+                  ELSE blk2.dlv^mon := " ";
+  IF body^len > 18 THEN blk2.obs ':=' raw[body^off + 18] FOR 3
+                  ELSE blk2.obs ':=' "   ";
+  RETURN ^err^ok;
+END;
+
+! Parse block 2 output (O-form)
+INT PROC ^fp^parse^blk2o (raw, body^off, body^len, blk2);
+  STRING .raw;
+  INT    body^off, body^len;
+  STRUCT .blk2 (^blk2^output^t);
+BEGIN
+  IF body^len < 45 THEN RETURN ^err^parse^block;
+  blk2.io^ind     := raw[body^off];
+  blk2.mt           ':=' raw[body^off + 1]  FOR 3;
+  blk2.input^time   ':=' raw[body^off + 4]  FOR 4;
+  blk2.mir          ':=' raw[body^off + 8]  FOR 28;
+  blk2.output^date  ':=' raw[body^off + 36] FOR 6;
+  blk2.output^time  ':=' raw[body^off + 42] FOR 4;
+  IF body^len >= 47 THEN blk2.priority := raw[body^off + 46]
+                   ELSE blk2.priority := "N";
+  RETURN ^err^ok;
+END;
+
+! ---------------------------------------------------------------------------
+! Block 4 walker.  Block 4 contents are a series of ":<tag>:<value>"
+! lines terminated by a single '-' on its own line, immediately followed
+! by the closing '}'.  A field can span multiple lines (continuation
+! lines do not start with ':').
+! ---------------------------------------------------------------------------
+INT PROC ^fp^parse^blk4 (raw, body^off, body^len, msg);
+  STRING .raw;
+  INT    body^off, body^len;
+  STRUCT .msg (^parsed^msg^t);
+BEGIN
+  INT i, end^off, n, taglen;
+  STRUCT .fld (^field^t);
+  INT line^start, line^len, j;
+  end^off := body^off + body^len;
+  i := body^off;
+  ! Skip leading CRLF -- block 4 always starts with one.
+  IF i < end^off AND raw[i] = %h0D THEN i := i + 1;
+  IF i < end^off AND raw[i] = %h0A THEN i := i + 1;
+  msg.n^fields := 0;
+  WHILE i < end^off DO
+    BEGIN
+      IF raw[i] = "-" THEN
+        BEGIN
+          ! End of block 4 -- '-' on its own line, terminator.
+          RETURN ^err^ok;
+        END;
+      IF raw[i] <> ":" THEN RETURN ^err^parse^field;
+      i := i + 1;
+      ! Tag is 2 or 3 chars terminated by ':'.
+      IF msg.n^fields >= 64 THEN RETURN ^err^parse^field;
+      @fld := @msg.fld[msg.n^fields];
+      taglen := 0;
+      WHILE i < end^off AND raw[i] <> ":" AND taglen < 3 DO
+        BEGIN
+          fld.tag[taglen] := raw[i];
+          taglen := taglen + 1;
+          i := i + 1;
+        END;
+      ! Pad tag to 3 with spaces.
+      WHILE taglen < 3 DO
+        BEGIN
+          fld.tag[taglen] := " ";
+          taglen := taglen + 1;
+        END;
+      IF i >= end^off OR raw[i] <> ":" THEN RETURN ^err^parse^field;
+      i := i + 1;                     ! step past the trailing ':'
+      ! Collect lines until the next ':' tag or until '-}' terminator.
+      fld.n^lines := 0;
+      fld.total^len := 0;
+      WHILE i < end^off DO
+        BEGIN
+          line^start := i;
+          WHILE i < end^off AND raw[i] <> %h0D AND raw[i] <> %h0A DO
+            i := i + 1;
+          line^len := i - line^start;
+          IF fld.n^lines < ^max^lines^per^field THEN
+            BEGIN
+              fld.line^off[fld.n^lines] := fld.total^len;
+              FOR j := 0 TO line^len - 1 DO
+                IF fld.total^len < ^max^field^bytes THEN
+                  BEGIN
+                    fld.data[fld.total^len] := raw[line^start + j];
+                    fld.total^len := fld.total^len + 1;
+                  END;
+              fld.n^lines := fld.n^lines + 1;
+            END;
+          ! Skip CRLF.
+          IF i < end^off AND raw[i] = %h0D THEN i := i + 1;
+          IF i < end^off AND raw[i] = %h0A THEN i := i + 1;
+          ! If next char starts a new tag or terminator, stop.
+          IF i >= end^off THEN
+            BEGIN
+              msg.n^fields := msg.n^fields + 1;
+              RETURN ^err^ok;
+            END;
+          IF raw[i] = ":" THEN
+            BEGIN
+              msg.n^fields := msg.n^fields + 1;
+              GOTO next^field;
+            END;
+          IF raw[i] = "-" THEN
+            BEGIN
+              msg.n^fields := msg.n^fields + 1;
+              RETURN ^err^ok;
+            END;
+        END;
+      next^field:
+    END;
+  RETURN ^err^ok;
+END;
+
+! ---------------------------------------------------------------------------
+! Top-level parse.  Walks blocks 1, 2, 3, 4, 5 in order; absent blocks
+! are tolerated (e.g. inbound notifications often omit block 3).
+! ---------------------------------------------------------------------------
+INT PROC ^fp^parse (raw, raw^len, msg);
+  STRING .raw;
+  INT    raw^len;
+  STRUCT .msg (^parsed^msg^t);
+BEGIN
+  INT off, blk^id, body^off, close^off, body^len, rc;
+  msg.raw^len := raw^len;
+  msg.raw ':=' raw FOR raw^len;
+  msg.blk3^present := 0;
+  msg.blk5^present := 0;
+  off := 0;
+  WHILE off < raw^len DO
+    BEGIN
+      rc := ^fp^scan^block^header (raw, raw^len, off, blk^id, body^off);
+      IF rc < 0 THEN RETURN rc;
+      rc := ^fp^find^close (raw, raw^len, off, close^off);
+      IF rc < 0 THEN RETURN rc;
+      body^len := close^off - body^off;
+      CASE blk^id OF
+        BEGIN
+          1 -> rc := ^fp^parse^blk1 (raw, body^off, body^len, msg.blk1);
+          2 ->
+            BEGIN
+              IF raw[body^off] = "I" THEN
+                rc := ^fp^parse^blk2i (raw, body^off, body^len, msg.blk2i)
+              ELSE
+                rc := ^fp^parse^blk2o (raw, body^off, body^len, msg.blk2o);
+            END;
+          3 -> msg.blk3^present := 1;
+          4 -> rc := ^fp^parse^blk4 (raw, body^off, body^len, msg);
+          5 -> msg.blk5^present := 1;
+          OTHERWISE -> ;        ! ignore unknown block ids
+        END;
+      IF rc < 0 THEN RETURN rc;
+      off := close^off + 1;
+    END;
+  RETURN ^err^ok;
+END;

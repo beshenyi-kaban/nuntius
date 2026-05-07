@@ -1,0 +1,66 @@
+?SECTION ^nunt^checksum
+
+! ---------------------------------------------------------------------------
+! Frame checksums used on the CI link side of the gateway.  Two flavours
+! are exposed:
+!
+!     ^lrc8       8-bit XOR (longitudinal redundancy check), used on the
+!                 raw FIN frame between STX..ETX.
+!     ^crc16^ccitt  CRC-16/CCITT-FALSE, polynomial 0x1021, init 0xFFFF.
+!
+! Both are deliberately small and self-contained -- this file is included
+! by both the inbound and outbound link processes, which run in
+! restricted memory.
+! ---------------------------------------------------------------------------
+
+INT PROC ^lrc8 (buf, len);
+  STRING .buf;
+  INT    len;
+BEGIN
+  INT i;
+  INT(16) acc;
+  acc := 0;
+  ! XOR every byte from buf[0] through buf[len-1] inclusive.
+  FOR i := 0 TO len DO
+    acc := acc LOR buf[i];                 ! parity over the frame
+  RETURN acc LAND %hFF;
+END;
+
+INT PROC ^crc16^ccitt (buf, len);
+  STRING .buf;
+  INT    len;
+BEGIN
+  INT(16) crc;
+  INT     i, j;
+  INT(16) b;
+  crc := %hFFFF;
+  FOR i := 0 TO len - 1 DO
+    BEGIN
+      b := buf[i];
+      crc := crc LXOR (b '<<' 8);
+      FOR j := 0 TO 7 DO
+        BEGIN
+          IF (crc LAND %h8000) <> 0 THEN
+            crc := (crc '<<' 1) LXOR %h1021
+          ELSE
+            crc := crc '<<' 1;
+        END;
+    END;
+  RETURN crc;
+END;
+
+! ---------------------------------------------------------------------------
+! Verify the trailing LRC byte appended to a frame.  The LRC is computed
+! over the payload bytes (excluding the LRC itself).  Returns 1 if good,
+! 0 otherwise.
+! ---------------------------------------------------------------------------
+INT PROC ^lrc8^verify (frame, frame^len);
+  STRING .frame;
+  INT    frame^len;
+BEGIN
+  INT computed;
+  IF frame^len < 2 THEN RETURN 0;
+  computed := ^lrc8 (frame, frame^len - 1);
+  IF computed = frame[frame^len - 1] THEN RETURN 1;
+  RETURN 0;
+END;

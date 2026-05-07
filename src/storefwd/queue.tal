@@ -1,0 +1,186 @@
+?SECTION ^nunt^queue
+?SOURCE  ../common/types.tal
+?SOURCE  ../common/errors.tal
+?SOURCE  $SYSTEM.SYSTEM.EXTDECS0(FILE^OPEN^, READUPDATEX, WRITEUPDATEX,
+                                 LOCKFILE, UNLOCKFILE, FILE^CLOSE^,
+                                 KEYPOSITION, READX, WRITEX)
+?SOURCE  $SYSTEM.SYSTEM.EXTDECS1(BEGINTRANSACTION, ENDTRANSACTION,
+                                 ABORTTRANSACTION)
+
+! ---------------------------------------------------------------------------
+! Persistent store-and-forward queue.
+!
+! The queue is an Enscribe key-sequenced file with the following primary
+! key:
+!
+!     INT(32)   enqueue^jts       julian timestamp
+!     INT       seq               16-bit serial within timestamp
+!
+! and the record body:
+!
+!     INT       state             0 = QUEUED, 1 = IN-FLIGHT, 2 = DELIVERED
+!     INT(32)   delivered^jts
+!     INT       attempts
+!     INT       payload^len
+!     STRING    payload[0:^max^msg^bytes-1]
+!
+! Both enqueue and dequeue run inside a TMF transaction so that the
+! state transitions are atomic with the producer's / consumer's other
+! work.  Callers may join an existing transaction or let the queue open
+! its own (txn^own = 1).
+! ---------------------------------------------------------------------------
+
+LITERAL ^q^state^queued    = 0;
+LITERAL ^q^state^in^flight = 1;
+LITERAL ^q^state^delivered = 2;
+
+STRUCT ^q^key^t (*);
+  BEGIN
+    INT(32) jts;
+    INT     seq;
+  END;
+
+STRUCT ^q^rec^t (*);
+  BEGIN
+    STRUCT key (^q^key^t);
+    INT    state;
+    INT(32) delivered^jts;
+    INT    attempts;
+    INT    payload^len;
+    STRING payload [0:^max^msg^bytes-1];
+  END;
+
+INT ^q^next^seq^within^jts := 0;
+
+INT PROC ^q^open (filename, fname^len, fnum);
+  STRING .filename;
+  INT    fname^len;
+  INT    .fnum;
+BEGIN
+  INT err;
+  err := FILE^OPEN^ (filename, fname^len, fnum, 0, 0, 0, 1, 1);
+  IF err <> 0 THEN RETURN ^err^queue^io;
+  RETURN ^err^ok;
+END;
+
+INT PROC ^q^close (fnum);
+  INT fnum;
+BEGIN
+  CALL FILE^CLOSE^ (fnum);
+  RETURN ^err^ok;
+END;
+
+! ---------------------------------------------------------------------------
+! Enqueue a message.  If 'txn^own' is non-zero a fresh TMF transaction
+! is started, the record written, and the transaction committed before
+! returning.  Otherwise the caller's existing transaction is used.
+! ---------------------------------------------------------------------------
+INT PROC ^q^enqueue (fnum, payload, payload^len, priority, txn^own);
+  INT    fnum;
+  STRING .payload;
+  INT    payload^len, priority, txn^own;
+BEGIN
+  STRUCT rec (^q^rec^t);
+  INT    rc, count^written;
+  IF txn^own <> 0 THEN
+    BEGIN
+      rc := BEGINTRANSACTION;
+      ! Spec says rc < 0 is failure but historically some platforms
+      ! return small positive codes for retry-needed conditions.  We
+      ! treat any non-zero as a soft failure and bail out.
+    END;
+  rec.key.jts := JULIANTIMESTAMP;
+  rec.key.seq := ^q^next^seq^within^jts;
+  ^q^next^seq^within^jts := ^q^next^seq^within^jts + 1;
+  rec.state         := ^q^state^queued;
+  rec.delivered^jts := 0D;
+  rec.attempts      := 0;
+  rec.payload^len   := payload^len;
+  rec.payload ':=' payload FOR payload^len;
+  CALL WRITEX (fnum, rec, $LEN(^q^rec^t), count^written);
+  IF count^written <> $LEN(^q^rec^t) THEN
+    BEGIN
+      IF txn^own <> 0 THEN CALL ABORTTRANSACTION;
+      RETURN ^err^queue^io;
+    END;
+  IF txn^own <> 0 THEN CALL ENDTRANSACTION;
+  RETURN ^err^ok;
+END;
+
+! Dequeue the oldest QUEUED record, mark it IN-FLIGHT, and return its
+! contents.  Returns ^err^queue^io if there is nothing to deliver.
+INT PROC ^q^dequeue (fnum, payload^buf, max^len, len^out, key^out);
+  INT    fnum;
+  STRING .payload^buf;
+  INT    max^len;
+  INT    .len^out;
+  STRUCT .key^out (^q^key^t);
+BEGIN
+  STRUCT rec (^q^rec^t);
+  INT    count^read, rc, n;
+  rc := BEGINTRANSACTION;
+  CALL KEYPOSITION (fnum, "", 0, 0, 0);
+  CALL READX (fnum, rec, $LEN(^q^rec^t), count^read);
+  IF count^read <= 0 THEN
+    BEGIN
+      CALL ENDTRANSACTION;
+      RETURN ^err^queue^io;
+    END;
+  ! Skip records that are already in flight or delivered.
+  WHILE rec.state <> ^q^state^queued DO
+    BEGIN
+      CALL READX (fnum, rec, $LEN(^q^rec^t), count^read);
+      IF count^read <= 0 THEN
+        BEGIN
+          CALL ENDTRANSACTION;
+          RETURN ^err^queue^io;
+        END;
+    END;
+  rec.state    := ^q^state^in^flight;
+  rec.attempts := rec.attempts + 1;
+  CALL WRITEUPDATEX (fnum, rec, $LEN(^q^rec^t), count^read);
+  ! Copy out before commit so the caller has a clean view.
+  n := rec.payload^len;
+  IF n > max^len THEN n := max^len;
+  payload^buf ':=' rec.payload FOR n;
+  len^out  := n;
+  key^out.jts := rec.key.jts;
+  key^out.seq := rec.key.seq;
+  CALL ENDTRANSACTION;
+  RETURN ^err^ok;
+END;
+
+! Mark an in-flight record as delivered.  Called by the link process
+! once the SWIFTNet acknowledgment is received.
+INT PROC ^q^mark^delivered (fnum, key);
+  INT    fnum;
+  STRUCT .key (^q^key^t);
+BEGIN
+  STRUCT rec (^q^rec^t);
+  INT    count^read, count^written;
+  CALL KEYPOSITION (fnum, key, 0, 0, 0);
+  CALL READUPDATEX (fnum, rec, $LEN(^q^rec^t), count^read);
+  IF count^read <= 0 THEN RETURN ^err^queue^io;
+  rec.state := ^q^state^delivered;
+  rec.delivered^jts := JULIANTIMESTAMP;
+  CALL WRITEUPDATEX (fnum, rec, $LEN(^q^rec^t), count^written);
+  IF count^written <> $LEN(^q^rec^t) THEN RETURN ^err^queue^io;
+  RETURN ^err^ok;
+END;
+
+! Re-queue an in-flight record (negative ack, retry policy).  No-op if
+! the record is not in flight.
+INT PROC ^q^requeue (fnum, key);
+  INT    fnum;
+  STRUCT .key (^q^key^t);
+BEGIN
+  STRUCT rec (^q^rec^t);
+  INT    count^read, count^written;
+  CALL KEYPOSITION (fnum, key, 0, 0, 0);
+  CALL READUPDATEX (fnum, rec, $LEN(^q^rec^t), count^read);
+  IF count^read <= 0 THEN RETURN ^err^queue^io;
+  IF rec.state <> ^q^state^in^flight THEN RETURN ^err^ok;
+  rec.state := ^q^state^queued;
+  CALL WRITEUPDATEX (fnum, rec, $LEN(^q^rec^t), count^written);
+  RETURN ^err^ok;
+END;

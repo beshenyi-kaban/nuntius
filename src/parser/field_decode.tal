@@ -1,0 +1,186 @@
+?SECTION ^nunt^field^decode
+?SOURCE  ../common/types.tal
+?SOURCE  ../common/errors.tal
+?SOURCE  ../common/util.tal
+
+! ---------------------------------------------------------------------------
+! Per-field decoders.
+!
+! These take a parsed ^field^t and produce a small "view" struct.  The
+! ones that matter for routing are 20 (sender's reference), 21 (related
+! reference), 32A (value-date / currency / amount) and 50/59 (party
+! identifiers).
+!
+! Amounts on the SWIFT wire use a comma as the decimal separator, never
+! a dot.  Trailing zeroes after the comma are *significant* and must be
+! preserved (see SWIFT user handbook, vol II).
+! ---------------------------------------------------------------------------
+
+STRUCT ^amount^t (*);
+  BEGIN
+    STRING ccy [0:2];
+    INT(32) units;            ! integer portion
+    INT     frac;             ! fractional portion in millionths
+    INT     scale;            ! number of decimal digits originally given
+  END;
+
+STRUCT ^date^ccy^amt^t (*);
+  BEGIN
+    INT(32) value^date;       ! YYYYMMDD
+    STRUCT  amt (^amount^t);
+  END;
+
+! Lookup a field by tag.  Returns -1 if not present.
+INT PROC ^fd^find (msg, tag2, tag3);
+  STRUCT .msg (^parsed^msg^t);
+  INT    tag2, tag3;
+BEGIN
+  INT i;
+  STRING t [0:2];
+  t[0] := tag2 / 256;
+  t[1] := tag2 LAND %hFF;
+  t[2] := tag3;
+  FOR i := 0 TO msg.n^fields - 1 DO
+    BEGIN
+      IF msg.fld[i].tag[0] = t[0] AND
+         msg.fld[i].tag[1] = t[1] AND
+         msg.fld[i].tag[2] = t[2] THEN
+        RETURN i;
+    END;
+  RETURN -1;
+END;
+
+! Parse an ASCII number with a single comma separating units and
+! fractional part.  No exponent, no thousands separator.  Examples:
+!     "123,45"      -> units=123  frac=450000  scale=2
+!     "0,001"       -> units=0    frac=1000    scale=3
+!     "1500,"       -> units=1500 frac=0       scale=0
+INT PROC ^fd^parse^amount^number (s, len, amt);
+  STRING .s;
+  INT    len;
+  STRUCT .amt (^amount^t);
+BEGIN
+  INT i, frac^digits;
+  INT(32) units;
+  INT     frac;
+  INT     seen^comma;
+  units := 0D;
+  frac  := 0;
+  frac^digits := 0;
+  seen^comma := 0;
+  FOR i := 0 TO len - 1 DO
+    BEGIN
+      IF s[i] = "," THEN
+        BEGIN
+          IF seen^comma <> 0 THEN RETURN ^err^parse^field;
+          seen^comma := 1;
+        END
+      ELSE IF s[i] >= "0" AND s[i] <= "9" THEN
+        BEGIN
+          IF seen^comma = 0 THEN
+            BEGIN
+              units := units * 10D + $DBL(s[i] - "0");
+            END
+          ELSE
+            BEGIN
+              IF frac^digits < 6 THEN
+                BEGIN
+                  frac := frac * 10 + (s[i] - "0");
+                  frac^digits := frac^digits + 1;
+                END;
+            END;
+        END
+      ELSE
+        RETURN ^err^parse^field;
+    END;
+  ! Scale 'frac' up to micro units (10^6) regardless of input precision.
+  WHILE frac^digits < 6 DO
+    BEGIN
+      frac := frac * 10;
+      frac^digits := frac^digits + 1;
+    END;
+  amt.units := units;
+  amt.frac  := frac;
+  amt.scale := frac^digits;
+  RETURN ^err^ok;
+END;
+
+! Decode field 32A (value-date currency amount).
+!     6!n   3!a   15d
+!     YYMMDD CCC  amount-with-comma
+INT PROC ^fd^decode^32a (fld, view);
+  STRUCT .fld  (^field^t);
+  STRUCT .view (^date^ccy^amt^t);
+BEGIN
+  INT(32) d;
+  IF fld.total^len < 10 THEN RETURN ^err^parse^field;
+  d := ^parse^yymmdd (fld.data);
+  IF d = -1D THEN RETURN ^err^parse^field;
+  view.value^date := d;
+  view.amt.ccy ':=' fld.data[6] FOR 3;
+  RETURN ^fd^parse^amount^number (fld.data[9], fld.total^len - 9, view.amt);
+END;
+
+! Decode field 32B (currency amount, no value-date).
+!     3!a 15d
+INT PROC ^fd^decode^32b (fld, view);
+  STRUCT .fld  (^field^t);
+  STRUCT .view (^date^ccy^amt^t);
+BEGIN
+  IF fld.total^len < 4 THEN RETURN ^err^parse^field;
+  view.value^date := 0D;
+  view.amt.ccy ':=' fld.data FOR 3;
+  RETURN ^fd^parse^amount^number (fld.data[3], fld.total^len - 3, view.amt);
+END;
+
+! Field 71F charges -- 3!a + amount.  Sign convention: positive value
+! always represents an amount *deducted* from the principal in transit,
+! never added.  The MT103 originator chooses to use 71F vs 71G based on
+! who bears the charge (BEN vs OUR).
+INT PROC ^fd^decode^71f (fld, view);
+  STRUCT .fld  (^field^t);
+  STRUCT .view (^date^ccy^amt^t);
+BEGIN
+  IF fld.total^len < 4 THEN RETURN ^err^parse^field;
+  view.value^date := 0D;
+  view.amt.ccy ':=' fld.data FOR 3;
+  RETURN ^fd^parse^amount^number (fld.data[3], fld.total^len - 3, view.amt);
+END;
+
+! Decode the sender's reference, field 20.  Plain ASCII, max 16 chars.
+INT PROC ^fd^decode^20 (fld, ref^buf);
+  STRUCT .fld (^field^t);
+  STRING .ref^buf;                     ! caller-provided 16-byte buffer
+BEGIN
+  INT n, i;
+  n := fld.total^len;
+  IF n > 16 THEN n := 16;
+  FOR i := 0 TO n - 1 DO ref^buf[i] := fld.data[i];
+  FOR i := n TO 15 DO ref^buf[i] := " ";
+  RETURN n;
+END;
+
+! Convert a decoded amount to a 64-bit integer expressed in *minor*
+! units (cents for USD, JPY units for JPY, etc).  This is the form
+! consumed by the GL hand-off and the limits engine.
+INT(32) PROC ^fd^to^minor (amt, ccy);
+  STRUCT .amt (^amount^t);
+  STRING .ccy;
+BEGIN
+  INT(32) result;
+  INT     minor^digits;
+  ! Default to two minor units (cents) for everything except a small
+  ! list of zero-decimal currencies.
+  IF (ccy[0] = "J" AND ccy[1] = "P" AND ccy[2] = "Y") OR
+     (ccy[0] = "K" AND ccy[1] = "R" AND ccy[2] = "W") OR
+     (ccy[0] = "C" AND ccy[1] = "L" AND ccy[2] = "P") THEN
+    minor^digits := 0
+  ELSE
+    minor^digits := 2;
+  ! amt.frac is always normalised to micro units (10^6).
+  IF minor^digits = 0 THEN
+    result := amt.units
+  ELSE
+    result := amt.units * 100D + $DBL(amt.frac / 10000);
+  RETURN result;
+END;

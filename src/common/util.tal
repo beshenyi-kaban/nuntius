@@ -1,0 +1,174 @@
+?SECTION ^nunt^util
+?SOURCE  $SYSTEM.SYSTEM.EXTDECS0(JULIANTIMESTAMP, INTERPRETTIMESTAMP)
+
+! ---------------------------------------------------------------------------
+! Small helper routines: case folding, string compare, date parsing,
+! BCD decoding, hex conversion.  Every routine in here is meant to be
+! called from at least two other modules; nothing app-specific lives
+! here.
+! ---------------------------------------------------------------------------
+
+! Upper case a single ASCII byte (a..z -> A..Z).  Other bytes returned
+! unchanged.
+INT PROC ^upper^byte (c);
+  INT c;
+BEGIN
+  IF c >= "a" AND c <= "z" THEN RETURN c - ("a" - "A");
+  RETURN c;
+END;
+
+! In-place upper case of a fixed-length string.
+PROC ^upper^string (s, len);
+  STRING .s;
+  INT    len;
+BEGIN
+  INT i;
+  FOR i := 0 TO len - 1 DO
+    s[i] := ^upper^byte (s[i]);
+END;
+
+! Compare two byte strings, length n.  Returns 0 on equal, -1 / 1 otherwise.
+INT PROC ^cmp^bytes (a, b, n);
+  STRING .a, .b;
+  INT    n;
+BEGIN
+  INT i;
+  FOR i := 0 TO n - 1 DO
+    BEGIN
+      IF a[i] < b[i] THEN RETURN -1;
+      IF a[i] > b[i] THEN RETURN  1;
+    END;
+  RETURN 0;
+END;
+
+! Convert a single ASCII hex digit '0'..'9','A'..'F','a'..'f' to its
+! integer value 0..15.  Returns -1 on a non-hex byte.
+INT PROC ^hex^digit (c);
+  INT c;
+BEGIN
+  IF c >= "0" AND c <= "9" THEN RETURN c - "0";
+  IF c >= "A" AND c <= "F" THEN RETURN c - "A" + 10;
+  IF c >= "a" AND c <= "f" THEN RETURN c - "a" + 10;
+  RETURN -1;
+END;
+
+! Decode a 2-char ASCII hex pair into a byte.  Returns -1 if either
+! character is not a hex digit.
+INT PROC ^hex^pair (hi, lo);
+  INT hi, lo;
+BEGIN
+  INT a, b;
+  a := ^hex^digit (hi);
+  b := ^hex^digit (lo);
+  IF a < 0 OR b < 0 THEN RETURN -1;
+  RETURN (a '<<' 4) LOR b;
+END;
+
+! Decode a hex ASCII string into a byte buffer.  'src^len' must be even.
+! Writes 'src^len/2' bytes into 'dst'.  Returns the number of bytes
+! decoded, or -1 on a malformed input.
+INT PROC ^hex^decode (src, src^len, dst);
+  STRING .src;
+  INT    src^len;
+  STRING .dst;
+BEGIN
+  INT i, b;
+  IF src^len LAND 1 THEN RETURN -1;
+  FOR i := 0 TO src^len / 2 - 1 DO
+    BEGIN
+      b := ^hex^pair (src[i*2], src[i*2 + 1]);
+      IF b < 0 THEN RETURN -1;
+      dst[i] := b;
+    END;
+  RETURN src^len / 2;
+END;
+
+! ---------------------------------------------------------------------------
+! Decode a packed BCD pair.  High nibble is the *tens* digit, low nibble
+! the units digit.  Returns the decimal value 0..99, or -1 on a non-BCD
+! input.
+! ---------------------------------------------------------------------------
+INT PROC ^bcd^decode (b);
+  INT b;
+BEGIN
+  INT hi, lo;
+  hi := b LAND %hF;
+  lo := (b '>>' 4) LAND %hF;
+  IF hi > 9 OR lo > 9 THEN RETURN -1;
+  RETURN hi * 10 + lo;
+END;
+
+! ---------------------------------------------------------------------------
+! Parse a SWIFT YYMMDD date.  Returns a packed integer YYYYMMDD on
+! success, -1 on a malformed input.  The century pivot is 1980: years
+! 80..99 -> 1980..1999, 00..79 -> 2000..2079.
+! ---------------------------------------------------------------------------
+INT(32) PROC ^parse^yymmdd (s);
+  STRING .s;
+BEGIN
+  INT yy, mm, dd, yyyy;
+  IF s[0] < "0" OR s[0] > "9" THEN RETURN -1D;
+  IF s[1] < "0" OR s[1] > "9" THEN RETURN -1D;
+  IF s[2] < "0" OR s[2] > "9" THEN RETURN -1D;
+  IF s[3] < "0" OR s[3] > "9" THEN RETURN -1D;
+  IF s[4] < "0" OR s[4] > "9" THEN RETURN -1D;
+  IF s[5] < "0" OR s[5] > "9" THEN RETURN -1D;
+  yy := (s[0] - "0") * 10 + (s[1] - "0");
+  mm := (s[2] - "0") * 10 + (s[3] - "0");
+  dd := (s[4] - "0") * 10 + (s[5] - "0");
+  IF mm < 1 OR mm > 12 THEN RETURN -1D;
+  IF dd < 1 OR dd > 31 THEN RETURN -1D;
+  IF yy >= 80 THEN yyyy := 1900 + yy
+              ELSE yyyy := 2000 + yy;
+  RETURN $DBL(yyyy) * 10000D + $DBL(mm) * 100D + $DBL(dd);
+END;
+
+! ---------------------------------------------------------------------------
+! Parse a SWIFT YYYYMMDD date, used in the field 32A second flavour.
+! Same return convention as ^parse^yymmdd.
+! ---------------------------------------------------------------------------
+INT(32) PROC ^parse^yyyymmdd (s);
+  STRING .s;
+BEGIN
+  INT i, yyyy, mm, dd;
+  FOR i := 0 TO 7 DO
+    IF s[i] < "0" OR s[i] > "9" THEN RETURN -1D;
+  yyyy := (s[0] - "0") * 1000 + (s[1] - "0") * 100
+        + (s[2] - "0") * 10   + (s[3] - "0");
+  mm   := (s[4] - "0") * 10 + (s[5] - "0");
+  dd   := (s[6] - "0") * 10 + (s[7] - "0");
+  IF mm < 1 OR mm > 12 THEN RETURN -1D;
+  IF dd < 0 OR dd > 31 THEN RETURN -1D;
+  RETURN $DBL(yyyy) * 10000D + $DBL(mm) * 100D + $DBL(dd);
+END;
+
+! ---------------------------------------------------------------------------
+! GMT timestamp as a 14-byte string YYYYMMDDHHMMSS.  The CSP audit
+! routines need this; SWIFT requires GMT, never local time.
+! ---------------------------------------------------------------------------
+PROC ^now^gmt^14 (buf);
+  STRING .buf;
+BEGIN
+  INT(32) jts;
+  INT     parts[0:7];
+  INT     i;
+  INT     yyyy, mm, dd, hh, mi, ss;
+  jts := JULIANTIMESTAMP;
+  CALL INTERPRETTIMESTAMP (jts, parts);
+  yyyy := parts[0]; mm := parts[1]; dd := parts[2];
+  hh   := parts[3]; mi := parts[4]; ss := parts[5];
+  buf[ 0] := "0" + (yyyy / 1000);
+  buf[ 1] := "0" + ((yyyy / 100) MOD 10);
+  buf[ 2] := "0" + ((yyyy / 10) MOD 10);
+  buf[ 3] := "0" + (yyyy MOD 10);
+  buf[ 4] := "0" + (mm / 10);
+  buf[ 5] := "0" + (mm MOD 10);
+  buf[ 6] := "0" + (dd / 10);
+  buf[ 7] := "0" + (dd MOD 10);
+  buf[ 8] := "0" + (hh / 10);
+  buf[ 9] := "0" + (hh MOD 10);
+  buf[10] := "0" + (mi / 10);
+  buf[11] := "0" + (mi MOD 10);
+  buf[12] := "0" + (ss / 10);
+  buf[13] := "0" + (ss MOD 10);
+END;
